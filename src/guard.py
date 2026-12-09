@@ -264,6 +264,18 @@ def body_reach_m(cfg: GuardConfig) -> float:
     return max(corners)
 
 
+def _within_reach(points: np.ndarray, cfg: GuardConfig, travel_m: float) -> np.ndarray:
+    """The points the padded body could touch while its origin moves at most ``travel_m``.
+
+    Exact, not a guess: anything farther can never be hit, so leaving it out
+    only saves work (most of a room's walls, when the check looks ahead 1-2 m).
+    """
+    if points.size == 0:
+        return points
+    limit = travel_m + body_reach_m(cfg) + 1.5 * cfg.padding_m + 0.01
+    return points[np.hypot(points[:, 0], points[:, 1]) <= limit]
+
+
 def _rot_step(cfg: GuardConfig) -> float:
     """Turn checked per step: an arm held far out moves no more than ``step_m`` a step."""
     if not cfg.parts:
@@ -309,6 +321,7 @@ def _regulate_arc(
     steps = max(1, min(steps, 400))
     times = (np.arange(steps) + 1) * dt
     xs, ys, thetas = _poses_along(twist, times)
+    points = _within_reach(points, cfg, speed * float(times[-1]))
     # Scan in short chunks so a nearby wall does not build a full
     # steps×points temporary for the far horizon.
     chunk = 16
@@ -353,6 +366,7 @@ def _regulate_spin(
     steps = max(1, min(int(math.ceil(horizon / step)), 400))
     angles = (np.arange(steps) + 1) * step
     signed = math.copysign(1.0, twist.wz_rad_s) * angles
+    points = _within_reach(points, cfg, 0.0)
     counts = _hit_counts(np.zeros(steps), np.zeros(steps), signed, points, cfg, half_width, half_length)
     hits = np.flatnonzero(counts >= min_points)
     if hits.size == 0:

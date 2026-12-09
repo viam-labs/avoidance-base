@@ -43,7 +43,7 @@ from .frames import (
     resolve_footprint,
 )
 from .guard import GuardConfig, GuardResult, Twist, decide
-from .obstacles import parse_pcd, prepare_base_points
+from .obstacles import parse_pcd, prepare_base_points, thin_by_cell
 from .runtime import get_parent_robot
 
 LOGGER = getLogger(__name__)
@@ -62,8 +62,13 @@ DEFAULT_ASSUMED_MAX_LINEAR_MPS = 0.5
 CLOUD_RPC_TIMEOUT_S = 2.0
 CHILD_RPC_TIMEOUT_S = 1.0
 DEFAULT_ASSUMED_MAX_ANGULAR_DPS = 90.0
-MAX_CLOUD_POINTS = 2500
-GUARD_MAX_POINTS = 2000
+# Ceilings, not targets: clouds are thinned to a few points per 3 cm cell
+# (``thin_by_cell``), which on G2-Genie's two Livox frames leaves about 4,000
+# points; cells only coarsen past these. Each camera's cloud is also cut to
+# 4 x MAX_CLOUD_POINTS (every k-th return) before its transform, which leaves a
+# 20,000-point lidar frame whole and thins a VGA depth cloud ~15 times.
+MAX_CLOUD_POINTS = 5000
+GUARD_MAX_POINTS = 8000
 # A part of the body this close to inside the base adds nothing to it.
 PART_TOLERANCE_M = 0.01
 
@@ -463,6 +468,7 @@ class AvoidanceBase(Base):
             loop = asyncio.get_running_loop()
             length = self._guard.length_m
             width = self._guard.width_m
+            min_points = self._guard.min_points
             points = await loop.run_in_executor(
                 None,
                 lambda: prepare_base_points(
@@ -476,6 +482,7 @@ class AvoidanceBase(Base):
                     max_points=MAX_CLOUD_POINTS,
                     self_filter=self_filter,
                     body_boxes_m=body_boxes,
+                    per_cell=min_points,
                 ),
             )
             self._clouds[name] = (time.monotonic(), points)
@@ -514,10 +521,8 @@ class AvoidanceBase(Base):
         if not chunks:
             return np.empty((0, 2)), False
         points = np.concatenate(chunks, axis=0)
-        if len(points) > GUARD_MAX_POINTS:
-            step = int(math.ceil(len(points) / float(GUARD_MAX_POINTS)))
-            points = points[:: max(1, step)]
-        return points, False
+        # Keep what every occupied cell needs to count as an obstacle, not every k-th point.
+        return thin_by_cell(points, GUARD_MAX_POINTS, self._guard.min_points), False
 
     def _evaluate(self, twist: Twist) -> GuardResult:
         self._sync_parts()

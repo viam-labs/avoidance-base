@@ -143,3 +143,25 @@ def test_the_self_filter_drops_the_robot_and_learns_when_the_cloud_was_thinned()
         self_filter=own,
     )
     assert calls[-1][1] is True
+
+
+def test_thinning_keeps_a_thin_obstacle_a_stride_would_lose():
+    from src.obstacles import _downsample, thin_by_cell
+
+    rng = np.random.default_rng(5)
+    # A wall 3 m long with 6,000 returns, and a chair leg with 4 returns in one spot.
+    wall = np.column_stack([rng.uniform(-1.5, 1.5, 6000), np.full(6000, 2.0)])
+    leg = np.array([[0.4, 1.2], [0.405, 1.2], [0.41, 1.205], [0.4, 1.21]])
+    xy = np.vstack([wall[:3000], leg, wall[3000:]])
+
+    def leg_points(points):
+        return int(np.sum(np.hypot(points[:, 0] - 0.4, points[:, 1] - 1.2) < 0.03))
+
+    assert leg_points(_downsample(xy, 2000)) < 3  # every 4th point: the leg is no longer an obstacle
+    thinned = thin_by_cell(xy, 2000, per_cell=3)
+    assert leg_points(thinned) >= 3
+    assert len(thinned) <= 2000
+    # Kept points are the cloud's own, not moved.
+    assert {tuple(p) for p in thinned.tolist()} <= {tuple(p) for p in xy.tolist()}
+    # A ceiling smaller than the cells allow coarsens them, and holds.
+    assert len(thin_by_cell(xy, 300, per_cell=3)) <= 300

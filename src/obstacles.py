@@ -121,6 +121,42 @@ def _downsample(points: np.ndarray, max_points: int) -> np.ndarray:
     return points[:: max(1, step)]
 
 
+# Cells for thinning obstacle points: this fine, coarsened (doubling, up to
+# THIN_CELL_MAX_M) only when a cloud is too big for its budget even then.
+THIN_CELL_M = 0.03
+THIN_CELL_MAX_M = 0.24
+
+
+def thin_by_cell(xy: np.ndarray, max_points: int, per_cell: int, cell_m: float = THIN_CELL_M) -> np.ndarray:
+    """``xy`` with up to ``per_cell`` points kept in every occupied ``cell_m`` cell, at most ``max_points``.
+
+    Taking every k-th point thins a chair leg (a few returns stacked in one
+    spot) as hard as a wall, until it has fewer than the guard's
+    ``min_points`` and is ignored. Here every occupied cell keeps points, a
+    cell with ``per_cell`` returns keeps that many, and a wall with dozens per
+    cell keeps the same few. Only when that is still over ``max_points`` do
+    the cells double (to ``THIN_CELL_MAX_M``, then every k-th point). Kept
+    points are not moved.
+    """
+    xy = np.asarray(xy)
+    per_cell = max(1, int(per_cell))
+    if len(xy) <= per_cell:
+        return xy
+    cell = float(cell_m)
+    while True:
+        keys = np.floor(xy[:, :2] / cell).astype(np.int64)
+        key = keys[:, 0] * (1 << 32) + keys[:, 1]
+        order = np.argsort(key, kind="stable")
+        sorted_key = key[order]
+        first = np.flatnonzero(np.r_[True, sorted_key[1:] != sorted_key[:-1]])
+        sizes = np.diff(np.r_[first, len(key)])
+        rank = np.arange(len(key)) - np.repeat(first, sizes)
+        kept = np.sort(order[rank < per_cell])
+        if max_points <= 0 or len(kept) <= max_points or cell >= THIN_CELL_MAX_M:
+            return _downsample(xy[kept], max_points)
+        cell *= 2.0
+
+
 # A box ``(x_min, x_max, y_min, y_max, z_min, z_max)`` in the base frame, metres.
 Box = Tuple[float, float, float, float, float, float]
 
@@ -209,8 +245,12 @@ def prepare_base_points(
     max_points: int = 2500,
     self_filter: Optional[Callable[[np.ndarray, bool], np.ndarray]] = None,
     body_boxes_m: Sequence[Box] = (),
+    per_cell: int = 3,
 ) -> np.ndarray:
     """Return ``(N, 2)`` obstacle XY in the base frame, metres.
+
+    The result is cut to ``max_points`` by ``thin_by_cell``, keeping up to
+    ``per_cell`` (the guard's ``min_points``) in every occupied cell.
 
     ``base_t_camera_mm`` is the camera pose in the base (+Y forward, +X right).
     Coordinates may be millimetres or metres; metres are detected from the
@@ -279,4 +319,4 @@ def prepare_base_points(
     if max_range_m > 0.0:
         radial = np.hypot(xy[:, 0], xy[:, 1])
         xy = xy[radial <= max_range_m]
-    return _downsample(xy, max_points)
+    return thin_by_cell(xy, max_points, per_cell)

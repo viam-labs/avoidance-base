@@ -151,3 +151,16 @@ def test_something_under_the_arm_may_be_left_but_not_pushed_deeper():
 def test_parts_widen_the_turn_reach():
     assert body_reach_m(_cfg()) == pytest.approx(math.hypot(0.3, 0.2))
     assert body_reach_m(_cfg(parts=ARM_RIGHT)) == pytest.approx(math.hypot(0.9, 0.05))
+
+
+def test_points_out_of_reach_are_left_out_without_changing_any_decision(monkeypatch):
+    import src.guard as guard
+
+    rng = np.random.default_rng(9)
+    twists = [Twist(vy_mps=0.4), Twist(vy_mps=-0.3), Twist(wz_rad_s=0.8), Twist(vx_mps=0.2, wz_rad_s=-0.4)]
+    configs = [_cfg(), _cfg(parts=ARM_AHEAD), _cfg(parts=ARM_RIGHT)]
+    clouds = [rng.uniform(-3, 3, (300, 2)) for _ in range(15)]
+    pruned = [[regulate(t, c, cfg) for t in twists for cfg in configs] for c in clouds]
+    monkeypatch.setattr(guard, "_within_reach", lambda points, cfg, travel_m: points)
+    whole = [[regulate(t, c, cfg) for t in twists for cfg in configs] for c in clouds]
+    assert pruned == whole
