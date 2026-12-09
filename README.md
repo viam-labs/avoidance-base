@@ -41,7 +41,7 @@ The orientation above aims a camera-optical cloud (+Z forward, +X right, +Y down
 
 Everything that hangs from the base in the frame system and has a geometry is part of the robot: arms, grippers, a torso or head, a mast or tray. Arms, gantries and grippers are posed from their joints, read 5 times a second, through the kinematic models viam-server reports for them. Frames that hang from `world` without going through the base are not part of the robot. This comes from the [robot-body](https://github.com/viam-labs/robot-body) library, which nav-stack uses too.
 
-- Points that land on the robot (within 4 cm of its shapes) are dropped, so an arm held out in front is not an obstacle. Slack cords hanging off an arm are dropped too: a cluster of at most 4 points, no more than 4 cm across, within 15 cm of the arm. Cords are only looked for in a cloud that was not thinned; a thinned wall or chair leg near the arm could look as sparse.
+- Points that land on the robot (within 4 cm of its shapes) are dropped, so an arm held out in front is not an obstacle. Slack cords hanging off an arm are dropped too: a cluster of at most 4 points, no more than 4 cm across, within 15 cm of the arm. A chair leg or a person there gives more and is kept. Points within 15 cm of the robot's parts are checked at full resolution, before the rest of a large cloud is thinned (a 20,000-point lidar frame is cut to every second point), because thinning would break a chair leg into single points that look like cords.
 - Each arm with what is mounted on it, and each attachment that reaches past the base, is a box swept with the base. The robot slows and stops before the gripper meets a wall, and does not spin an outstretched arm through a person. Something already under an arm's box may be backed away from but not pushed deeper, and the base may not reach it.
 - A camera mounted on an arm is posed through the arm's joints. Its clouds are not used until the arm's joints have been read, so driving holds until then.
 
@@ -60,7 +60,7 @@ The boxes are flat: an arm held high over a low table counts as if it were at th
 | `exclude` | `[]` | Frames whose shapes do not count (a geometry that is wrong) |
 | `cord_reach_m`, `cord_max_points`, `cord_max_size_m` | `0.15`, `4`, `0.04` | What counts as a cord; `cord_max_points: 0` turns cords off |
 
-With `"robot_body": false`, a camera mounted on an arm cannot be posed, and driving stays stopped with a frame error naming it.
+With `"robot_body": false`, nothing is filtered and no parts are swept, but a camera mounted on an arm is still posed through the arm's joints.
 
 Optional attributes:
 

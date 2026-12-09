@@ -307,7 +307,6 @@ class AvoidanceBase(Base):
             return
         self._frames_checked_at = time.monotonic()
         tree = FrameTree.from_configs(configs)
-        body = self._ensure_body(robot)
         poses: Dict[str, np.ndarray] = {}
         moving: Dict[str, Tuple[str, ...]] = {}
         missing: list[str] = []
@@ -333,28 +332,32 @@ class AvoidanceBase(Base):
         self._guard = dataclasses.replace(self._guard, length_m=length, width_m=width)
         self._poses_mm = poses
         self._moving_cameras = moving
+        self._ensure_body(robot, poses_cameras=bool(moving))
         if missing:
             self._note_frame_error(
                 f"cameras {missing} are not framed on base {self._base_name!r}; "
                 "parent each camera to that base (or a link under it), not world"
             )
             return
-        untracked = sorted(name for name in moving if body is None)
-        if untracked:
-            self._note_frame_error(
-                f"cameras {untracked} move with {sorted({c for n in untracked for c in moving[n]})}, "
-                "and robot_body is off, so where they point is unknown; turn robot_body on"
-            )
-            return
         self._frames_ok = True
         self._frame_error = ""
 
-    def _ensure_body(self, robot: Any) -> Optional[live.BodyTracker]:
-        """The robot-body tracker for this base, started on first use; None when turned off."""
-        if self._body is None and self._body_settings.enabled:
+    @property
+    def _body_filters(self) -> bool:
+        """Whether the robot body filters the clouds and adds parts (``robot_body`` on)."""
+        return self._body is not None and self._body_settings.enabled
+
+    def _ensure_body(self, robot: Any, *, poses_cameras: bool) -> Optional[live.BodyTracker]:
+        """The robot-body tracker for this base, started on first use.
+
+        It runs with ``robot_body`` on, and also with it off when a camera
+        rides on an arm: the arm's joints say where that camera points. With
+        it off, nothing is filtered and no parts are added.
+        """
+        if self._body is None and (self._body_settings.enabled or poses_cameras):
             self._body = live.acquire(
                 self._base_name,
-                self._body_settings,
+                dataclasses.replace(self._body_settings, enabled=True),
                 robot,
                 asyncio.get_running_loop(),
                 logger=lambda message: LOGGER.info("avoidance %r %s", self.name, message),
@@ -388,7 +391,7 @@ class AvoidanceBase(Base):
     def _self_filter(self):
         """``prepare_base_points``'s filter for the robot's own returns, or None."""
         body = self._body
-        if body is None or not body.snapshot.shapes:
+        if not self._body_filters or body is None or not body.snapshot.shapes:
             return None
 
         def own(points_m: np.ndarray, thinned: bool) -> np.ndarray:
@@ -396,10 +399,33 @@ class AvoidanceBase(Base):
 
         return own
 
+    def _body_boxes(self) -> Tuple[Tuple[float, float, float, float, float, float], ...]:
+        """Where returns stay at full resolution for the cord check: each part grown by ``cord_reach_m``.
+
+        Boxes are ``(x_min, x_max, y_min, y_max, z_min, z_max)`` in Viam base
+        axes, metres. Empty when cords are not looked for.
+        """
+        body = self._body
+        settings = self._body_settings
+        if not self._body_filters or body is None or settings.cord_max_points <= 0:
+            return ()
+        pad = max(settings.cord_reach_m, settings.filter_margin_m)
+        return tuple(
+            (
+                -float(p.y_max) - pad,
+                -float(p.y_min) + pad,
+                float(p.x_min) - pad,
+                float(p.x_max) + pad,
+                float(p.z_min) - pad,
+                float(p.z_max) + pad,
+            )
+            for p in body.parts()
+        )
+
     def _sync_parts(self) -> None:
         """Copy the body's parts into the guard when the body has moved."""
         body = self._body
-        if body is None:
+        if not self._body_filters or body is None:
             if self._guard.parts:
                 self._guard = dataclasses.replace(self._guard, parts=())
             return
@@ -420,6 +446,7 @@ class AvoidanceBase(Base):
             if camera is None or pose is None:
                 return
             self_filter = self._self_filter()
+            body_boxes = self._body_boxes() if self_filter is not None else ()
             try:
                 data = await abandon_after(
                     camera.get_point_cloud(timeout=CLOUD_RPC_TIMEOUT_S),
@@ -448,6 +475,7 @@ class AvoidanceBase(Base):
                     max_range_m=self._max_range_m,
                     max_points=MAX_CLOUD_POINTS,
                     self_filter=self_filter,
+                    body_boxes_m=body_boxes,
                 ),
             )
             self._clouds[name] = (time.monotonic(), points)
@@ -605,7 +633,11 @@ class AvoidanceBase(Base):
                 {"x": [round(x0, 3), round(x1, 3)], "y": [round(y0, 3), round(y1, 3)]}
                 for x0, x1, y0, y1 in self._guard.parts
             ],
-            "robot_body": self._body.status() if self._body is not None else {"enabled": False},
+            "robot_body": (
+                {**self._body.status(), "enabled": self._body_settings.enabled}
+                if self._body is not None
+                else {"enabled": False}
+            ),
             "cameras": cameras,
             "linear_mm_s": {
                 "x": self._last_result.twist.vx_mps * 1000.0,

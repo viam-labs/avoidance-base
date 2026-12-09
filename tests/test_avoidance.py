@@ -295,18 +295,80 @@ def test_an_arm_is_part_of_the_robot_and_its_camera_rides_on_it(monkeypatch):
     asyncio.run(_run())
 
 
-def test_a_camera_on_an_arm_holds_motion_when_robot_body_is_off(monkeypatch):
+def test_a_camera_on_an_arm_is_still_posed_when_robot_body_is_off(monkeypatch):
     import src.avoidance_base as avoidance_base
 
     monkeypatch.setattr(avoidance_base, "get_parent_robot", lambda: _ArmRobot(_Arm(0.0)))
 
     async def _run() -> None:
         base, _child = _arm_base(robot_body=False)
-        await base._refresh_frames()
-        assert not base._frames_ok
-        assert "robot_body" in base._frame_error and "wrist-cam" in base._frame_error
-        assert base._body is None
-        assert base._evaluate(Twist(vy_mps=0.4)).action == "stop"
+        try:
+            await base._refresh_frames()
+            assert base._frames_ok, base._frame_error
+            await _body_ready(base)
+            # The arm's joints are read to pose its camera...
+            assert base._camera_pose("wrist-cam")[:3, 3] == pytest.approx([0.0, 750.0, 400.0], abs=1e-6)
+            # ...but nothing is filtered and the arm is not swept.
+            assert base._self_filter() is None
+            assert base._body_boxes() == ()
+            base._sync_parts()
+            assert base._guard.parts == ()
+            assert base._status()["robot_body"]["enabled"] is False
+        finally:
+            await base.close()
+
+    asyncio.run(_run())
+
+
+def test_cords_are_judged_before_a_big_cloud_is_thinned(monkeypatch):
+    """A Livox-sized cloud (20k returns) is thinned to every 2nd return, which
+    breaks a chair leg's chain of returns into single points that look like
+    cords. Returns near the arm are judged at full resolution instead."""
+    import src.avoidance_base as avoidance_base
+    from src.obstacles import prepare_base_points
+
+    monkeypatch.setattr(avoidance_base, "get_parent_robot", lambda: _ArmRobot(_Arm(0.0)))
+
+    async def _run() -> None:
+        base, _child = _arm_base()
+        try:
+            await base._refresh_frames()
+            await _body_ready(base)
+            # The arm: x within 0.04 m of the centerline, y 0.25 to 0.75 m, z 0.36 to 0.44 m.
+            cord = [(0.10, 0.50, 0.40), (0.10, 0.51, 0.41)]  # 6 cm off the arm, 1 cm apart
+            leg = [(-0.12, 0.60, 0.30 + 0.02 * k) for k in range(6)]  # 8 cm off, 2 cm spacing
+            rng = np.random.default_rng(3)
+            wall = np.column_stack([rng.uniform(-2, 2, 20_000), np.full(20_000, 3.0), rng.uniform(0.1, 1.5, 20_000)])
+            cloud = np.vstack([wall[:10_000], cord, leg, wall[10_000:]]).astype(np.float32)
+            dropped = []
+            own = base._self_filter()
+
+            def recording(points_m, thinned):
+                mask = own(points_m, thinned)
+                dropped.append((thinned, points_m[mask].round(2).tolist()))
+                return mask
+
+            boxes = base._body_boxes()
+            assert boxes
+            prepare_base_points(
+                cloud,
+                np.eye(4),  # a lidar at the base origin, in base axes
+                z_min_m=0.05,
+                z_max_m=2.0,
+                footprint_length_m=0.6,
+                footprint_width_m=0.4,
+                max_range_m=0.0,
+                self_filter=recording,
+                body_boxes_m=boxes,
+            )
+            near_thinned, near_dropped = dropped[0]
+            assert near_thinned is False
+            assert sorted(near_dropped) == sorted([list(np.round(c, 2)) for c in cord])
+            # The far part of the cloud was thinned; nothing near the arm was in it.
+            assert dropped[1][0] is True and dropped[1][1] == []
+            assert base._body.cords_dropped == 2
+        finally:
+            await base.close()
 
     asyncio.run(_run())
 
