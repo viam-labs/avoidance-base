@@ -13,14 +13,25 @@ has already tripped, may be moved away from or passed alongside: a step is a
 hit only when it brings the body closer than that point's current clearance
 (Nav2 does not keep a surround zone active for every direction at once). It
 does not steer around obstacles.
+
+``parts`` are the rest of the robot that reaches past the base: one box per
+arm (with what is mounted on it) or attachment, from the robot body. They are
+swept with the base, so the robot slows and stops before a gripper held out in
+front meets a wall, and does not spin an outstretched arm through a person.
+A point inside a part's box already may be backed away from but not pushed
+deeper, and the base may not reach it.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Tuple
 
 import numpy as np
+
+# A step may not bring a point already inside a part this much deeper.
+_TOUCHING_SLACK_M = 0.002
 
 
 @dataclass(frozen=True)
@@ -54,6 +65,9 @@ class GuardConfig:
     min_points: int = 3
     step_m: float = 0.025
     rot_step_rad: float = 0.04
+    # Boxes ``(x_min, x_max, y_min, y_max)`` in the base frame (meters, +Y
+    # forward, +X right) for the parts of the robot that reach past the base.
+    parts: Tuple[Tuple[float, float, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,7 +91,7 @@ def _poses_along(twist: Twist, times: np.ndarray) -> tuple[np.ndarray, np.ndarra
     return x, y, theta
 
 
-def _counts_inside(
+def _inside(
     xs: np.ndarray,
     ys: np.ndarray,
     thetas: np.ndarray,
@@ -85,17 +99,11 @@ def _counts_inside(
     half_width: float,
     half_length: float,
 ) -> np.ndarray:
-    """How many points lie in the rectangle at each pose."""
+    """``(K, N)``: point n lies in the rectangle at pose k."""
     if points.size == 0:
-        return np.zeros(len(xs), dtype=int)
-    dx = points[None, :, 0] - xs[:, None]
-    dy = points[None, :, 1] - ys[:, None]
-    cos_t = np.cos(thetas)[:, None]
-    sin_t = np.sin(thetas)[:, None]
-    right = cos_t * dx + sin_t * dy
-    forward = -sin_t * dx + cos_t * dy
-    inside = (np.abs(right) <= half_width) & (np.abs(forward) <= half_length)
-    return inside.sum(axis=1)
+        return np.zeros((len(xs), 0), dtype=bool)
+    right, forward = _to_body(xs, ys, thetas, points)
+    return (np.abs(right) <= half_width) & (np.abs(forward) <= half_length)
 
 
 def _action_for(scale: float) -> str:
@@ -155,29 +163,112 @@ def _hit_counts(
 
     ``half_width`` and ``half_length`` are the unpadded body. Points already
     inside the padding keep a clearance floor and only count when a pose drops
-    below it, so backing away from a wall is not itself a collision.
+    below it, so backing away from a wall is not itself a collision. The same
+    holds for each part: a point counts once at a pose if it hits the base or
+    any part there.
     """
     counts = np.zeros(len(xs), dtype=int)
     if points.size == 0:
         return counts
+    hit = np.zeros((len(xs), len(points)), dtype=bool)
     clearance = _body_clearance(points, half_width, half_length)
     near = clearance <= cfg.padding_m
-    far = points[~near]
-    near_points = points[near]
-    if far.size:
-        counts += _counts_inside(
+    if (~near).any():
+        hit[:, ~near] |= _inside(
             xs,
             ys,
             thetas,
-            far,
+            points[~near],
             half_width + cfg.padding_m,
             half_length + cfg.padding_m,
         )
-    if near_points.size:
+    if near.any():
         floor = np.maximum(cfg.min_gap_m, clearance[near] - cfg.near_slack_m)
-        distance = _clearance_along(xs, ys, thetas, near_points, half_width, half_length)
-        counts += (distance < floor[None, :]).sum(axis=1)
-    return counts
+        distance = _clearance_along(xs, ys, thetas, points[near], half_width, half_length)
+        hit[:, near] |= distance < floor[None, :]
+    if cfg.parts:
+        hit |= _part_hits(xs, ys, thetas, points, cfg)
+    return hit.sum(axis=1)
+
+
+def _part_hits(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    thetas: np.ndarray,
+    points: np.ndarray,
+    cfg: GuardConfig,
+) -> np.ndarray:
+    """``(K, N)``: point n meets a part with the robot at pose k.
+
+    At the current pose (the origin) the body frame is the base frame, so a
+    point is near a part when it is inside that part's padded box now.
+    """
+    parts = cfg.parts
+    pad = cfg.padding_m
+    near = _parts_inside(points[None, :, 0], points[None, :, 1], parts, pad)[0]
+    right, forward = _to_body(xs, ys, thetas, points)
+    hit = np.zeros(right.shape, dtype=bool)
+    if (~near).any():
+        hit[:, ~near] = _parts_inside(right[:, ~near], forward[:, ~near], parts, pad)
+    if near.any():
+        now = _parts_signed_distance(points[None, near, 0], points[None, near, 1], parts)[0]
+        floor = _part_floor(now, cfg)
+        later = _parts_signed_distance(right[:, near], forward[:, near], parts)
+        hit[:, near] = later < floor[None, :]
+    return hit
+
+
+def _to_body(xs: np.ndarray, ys: np.ndarray, thetas: np.ndarray, points: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """``(K, N)`` right and forward of each point with the body at each pose."""
+    dx = points[None, :, 0] - xs[:, None]
+    dy = points[None, :, 1] - ys[:, None]
+    cos_t = np.cos(thetas)[:, None]
+    sin_t = np.sin(thetas)[:, None]
+    return cos_t * dx + sin_t * dy, -sin_t * dx + cos_t * dy
+
+
+def _parts_inside(right: np.ndarray, forward: np.ndarray, parts, pad: float) -> np.ndarray:
+    """Inside any part's box grown by ``pad``."""
+    hit = np.zeros(right.shape, dtype=bool)
+    for x0, x1, y0, y1 in parts:
+        hit |= (right >= x0 - pad) & (right <= x1 + pad) & (forward >= y0 - pad) & (forward <= y1 + pad)
+    return hit
+
+
+def _parts_signed_distance(right: np.ndarray, forward: np.ndarray, parts) -> np.ndarray:
+    """Distance to the nearest part's box: negative inside, by how deep."""
+    out = np.full(right.shape, np.inf)
+    for x0, x1, y0, y1 in parts:
+        qx = np.abs(right - (x0 + x1) / 2.0) - (x1 - x0) / 2.0
+        qy = np.abs(forward - (y0 + y1) / 2.0) - (y1 - y0) / 2.0
+        outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+        inside = np.minimum(np.maximum(qx, qy), 0.0)
+        out = np.minimum(out, outside + inside)
+    return out
+
+
+def _part_floor(distance: np.ndarray, cfg: GuardConfig) -> np.ndarray:
+    """How close a step may bring a part to points it is already near."""
+    floor = np.maximum(cfg.min_gap_m, distance - cfg.near_slack_m)
+    # A point closer than ``min_gap_m`` may not be approached, but it may be left.
+    floor = np.minimum(floor, np.maximum(0.0, distance - _TOUCHING_SLACK_M))
+    # Inside a part's box already: no deeper.
+    return np.where(distance < 0.0, distance - _TOUCHING_SLACK_M, floor)
+
+
+def body_reach_m(cfg: GuardConfig) -> float:
+    """The farthest corner of the base or a part from the base origin."""
+    corners = [math.hypot(cfg.length_m / 2.0, cfg.width_m / 2.0)]
+    for x0, x1, y0, y1 in cfg.parts:
+        corners.append(math.hypot(max(abs(x0), abs(x1)), max(abs(y0), abs(y1))))
+    return max(corners)
+
+
+def _rot_step(cfg: GuardConfig) -> float:
+    """Turn checked per step: an arm held far out moves no more than ``step_m`` a step."""
+    if not cfg.parts:
+        return cfg.rot_step_rad
+    return min(cfg.rot_step_rad, cfg.step_m / max(body_reach_m(cfg), 1e-3))
 
 
 def regulate(twist: Twist, points: np.ndarray, cfg: GuardConfig) -> GuardResult:
@@ -213,7 +304,7 @@ def _regulate_arc(
     horizon = max(0.5, speed * cfg.time_to_collision_s + cfg.stop_gap_m + 0.5)
     dt = cfg.step_m / speed
     if abs(twist.wz_rad_s) > 1e-6:
-        dt = min(dt, cfg.rot_step_rad / abs(twist.wz_rad_s))
+        dt = min(dt, _rot_step(cfg) / abs(twist.wz_rad_s))
     steps = int(math.ceil(horizon / cfg.step_m))
     steps = max(1, min(steps, 400))
     times = (np.arange(steps) + 1) * dt
@@ -254,11 +345,11 @@ def _regulate_spin(
     half_length: float,
     min_points: int,
 ) -> GuardResult:
-    reach = max(math.hypot(half_length, half_width), 1e-3)
+    reach = max(body_reach_m(cfg), 1e-3)
     stop_gap_rad = cfg.stop_gap_m / reach
     yaw = abs(twist.wz_rad_s)
     horizon = max(0.5, yaw * cfg.time_to_collision_s + stop_gap_rad)
-    step = cfg.rot_step_rad
+    step = _rot_step(cfg)
     steps = max(1, min(int(math.ceil(horizon / step)), 400))
     angles = (np.arange(steps) + 1) * step
     signed = math.copysign(1.0, twist.wz_rad_s) * angles

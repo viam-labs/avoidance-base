@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from viam.proto.common import Pose
 
-from src.frames import pose_matrix_in_destination
 from src.obstacles import parse_pcd, prepare_base_points
-from tests.test_frames import _identity, _part
+from tests.test_frames import _identity, _part, pose_matrix_in_destination
 
 
 def _ascii(points: list[tuple[float, float, float]]) -> bytes:
@@ -104,3 +104,42 @@ def test_body_and_optical_points_land_in_front_of_the_base():
         assert xy.shape == (1, 2)
         assert abs(xy[0, 0]) < 1e-4
         assert abs(xy[0, 1] - 1.2) < 1e-4
+
+
+def test_the_self_filter_drops_the_robot_and_learns_when_the_cloud_was_thinned():
+    transform = pose_matrix_in_destination(_camera_on_base(_identity(0, 200, 300)), "cam", "cart")
+    calls = []
+
+    def own(points_m, thinned):
+        calls.append((points_m.copy(), thinned))
+        return points_m[:, 1] < 0.8  # an arm out to 0.8 m ahead
+
+    cloud = np.array([(0.0, 0.5, 0.1), (0.0, 1.5, 0.1), (0.0, 0.5, 5.0)], dtype=np.float32)
+    xy = prepare_base_points(
+        cloud,
+        transform,
+        z_min_m=0.05,
+        z_max_m=2.0,
+        footprint_length_m=0.6,
+        footprint_width_m=0.4,
+        max_range_m=0.0,
+        self_filter=own,
+    )
+    # The arm return is gone, the wall past it stays, and the filter only saw in-band points.
+    assert xy.tolist() == [[0.0, pytest.approx(1.7)]]
+    assert len(calls) == 1 and calls[0][1] is False
+    assert calls[0][0].shape == (2, 3)
+    # A cloud thinned before the transform says so: cords cannot be told apart in it.
+    big = np.tile(cloud[:2], (10_000, 1))
+    prepare_base_points(
+        big,
+        transform,
+        z_min_m=0.05,
+        z_max_m=2.0,
+        footprint_length_m=0.6,
+        footprint_width_m=0.4,
+        max_range_m=0.0,
+        max_points=1000,
+        self_filter=own,
+    )
+    assert calls[-1][1] is True

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import List
+from typing import Callable, List, Optional
 
 import numpy as np
 
@@ -126,6 +126,7 @@ def prepare_base_points(
     footprint_width_m: float,
     max_range_m: float,
     max_points: int = 2500,
+    self_filter: Optional[Callable[[np.ndarray, bool], np.ndarray]] = None,
 ) -> np.ndarray:
     """Return ``(N, 2)`` obstacle XY in the base frame, metres.
 
@@ -133,6 +134,10 @@ def prepare_base_points(
     Coordinates may be millimetres or metres; metres are detected from the
     cloud's scale. Invalid and ``(0, 0, 0)`` pixels are dropped. Points inside
     the unpadded footprint are dropped so the chassis does not count as an obstacle.
+
+    ``self_filter``, when given, is called with the in-band ``(N, 3)`` points
+    (base frame, metres) and whether the cloud was thinned, and returns which
+    of them are the rest of the robot (an arm, a gripper); those are dropped.
 
     Depth and lidar clouds are often hundreds of thousands of returns. The
     expensive transform and height filter run only after an early stride
@@ -150,6 +155,7 @@ def prepare_base_points(
     # Keep a few times the final budget so height / footprint filtering still
     # has room to drop returns, without transforming a full VGA depth cloud.
     pre_cap = max(int(max_points) * 4, int(max_points))
+    thinned = 0 < pre_cap < len(points)
     points = _downsample(points, pre_cap)
     points = cloud_to_millimetres(points)
     if points.size == 0:
@@ -162,6 +168,12 @@ def prepare_base_points(
     transformed_m = transformed_m[band]
     if transformed_m.size == 0:
         return np.empty((0, 2), dtype=np.float32)
+    if self_filter is not None:
+        own = np.asarray(self_filter(transformed_m, thinned), dtype=bool)
+        if own.shape == (len(transformed_m),) and own.any():
+            transformed_m = transformed_m[~own]
+        if transformed_m.size == 0:
+            return np.empty((0, 2), dtype=np.float32)
 
     xy = transformed_m[:, :2]
     half_length = float(footprint_length_m) / 2.0
