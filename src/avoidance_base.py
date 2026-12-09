@@ -4,16 +4,24 @@ Commands are forwarded to an underlying base. ``SetVelocity`` and ``SetPower``
 are latched and rechecked at ``control_rate_hz`` against point clouds refreshed
 in the background at ``image_rate_hz``. ``MoveStraight`` and ``Spin`` run as
 velocity loops so the same limit applies mid-motion.
+
+The rest of the robot (arms, grippers, attachments that hang from the base in
+the frame system) comes from the robot-body library: its returns are dropped
+from the clouds, its parts are swept with the base, and a camera mounted on an
+arm is posed through the arm's joints.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import math
 import time
 from typing import Any, ClassVar, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+from robot_body import live
+from robot_body.frames import viam_to_base_link
 from typing_extensions import Self
 from viam.components.base import Base, Vector3
 from viam.components.camera import Camera
@@ -26,14 +34,16 @@ from viam.resource.types import Model, ModelFamily
 from viam.utils import ValueTypes, struct_to_dict
 
 from .frames import (
+    FrameTree,
     abandon_after,
     base_box_forward_lateral,
+    camera_pose_mm,
     fetch_frame_system_config,
-    pose_matrix_in_destination,
+    metres_to_millimetres,
     resolve_footprint,
 )
 from .guard import GuardConfig, GuardResult, Twist, decide
-from .obstacles import parse_pcd, prepare_base_points
+from .obstacles import parse_pcd, prepare_base_points, thin_by_cell
 from .runtime import get_parent_robot
 
 LOGGER = getLogger(__name__)
@@ -52,8 +62,15 @@ DEFAULT_ASSUMED_MAX_LINEAR_MPS = 0.5
 CLOUD_RPC_TIMEOUT_S = 2.0
 CHILD_RPC_TIMEOUT_S = 1.0
 DEFAULT_ASSUMED_MAX_ANGULAR_DPS = 90.0
-MAX_CLOUD_POINTS = 2500
-GUARD_MAX_POINTS = 2000
+# Ceilings, not targets: clouds are thinned to a few points per 3 cm cell
+# (``thin_by_cell``), which on G2-Genie's two Livox frames leaves about 4,000
+# points; cells only coarsen past these. Each camera's cloud is also cut to
+# 4 x MAX_CLOUD_POINTS (every k-th return) before its transform, which leaves a
+# 20,000-point lidar frame whole and thins a VGA depth cloud ~15 times.
+MAX_CLOUD_POINTS = 5000
+GUARD_MAX_POINTS = 8000
+# A part of the body this close to inside the base adds nothing to it.
+PART_TOLERANCE_M = 0.01
 
 
 class ObstacleStop(RuntimeError):
@@ -99,6 +116,13 @@ class AvoidanceBase(Base):
         self._block_reason = ""
         self._last_result = GuardResult(Twist(), "stop", 0.0)
         self._closed = False
+        # The rest of the robot: arms, grippers, attachments (robot-body).
+        self._body_settings = live.BodySettings()
+        self._body: Optional[live.BodyTracker] = None
+        self._body_version = -1
+        # Cameras that ride on a component with joints, and those components.
+        self._moving_cameras: Dict[str, Tuple[str, ...]] = {}
+        self._camera_notes: Dict[str, str] = {}
 
     @classmethod
     def validate_config(cls, config: ComponentConfig) -> tuple[Sequence[str], Sequence[str]]:
@@ -109,6 +133,7 @@ class AvoidanceBase(Base):
             raise ValueError("base is required")
         if not isinstance(cameras, list) or not cameras or not all(isinstance(name, str) and name for name in cameras):
             raise ValueError("cameras must be a non-empty list of camera names")
+        live.BodySettings.from_attrs(attrs)
         return [base_name, *cameras], []
 
     @classmethod
@@ -147,6 +172,12 @@ class AvoidanceBase(Base):
         self._frames_ok = False
         self._frame_error = "frame system not loaded"
         self._frames_checked_at = 0.0
+        live.release(self._body)
+        self._body = None
+        self._body_version = -1
+        self._body_settings = live.BodySettings.from_attrs(attrs)
+        self._moving_cameras = {}
+        self._camera_notes = {}
 
         self._child = child  # type: ignore[assignment]
         self._cameras = cameras
@@ -229,6 +260,8 @@ class AvoidanceBase(Base):
             except (asyncio.CancelledError, Exception):
                 pass
         self._tasks = []
+        live.release(self._body)
+        self._body = None
         if self._child is not None:
             try:
                 await self._child.stop()
@@ -278,14 +311,19 @@ class AvoidanceBase(Base):
             self._note_frame_error(f"frame system read failed: {exc}")
             return
         self._frames_checked_at = time.monotonic()
+        tree = FrameTree.from_configs(configs)
         poses: Dict[str, np.ndarray] = {}
+        moving: Dict[str, Tuple[str, ...]] = {}
         missing: list[str] = []
         for name in self._camera_names:
-            transform = pose_matrix_in_destination(configs, name, self._base_name)
+            transform = camera_pose_mm(tree, name, self._base_name)
             if transform is None:
                 missing.append(name)
-            else:
-                poses[name] = transform
+                continue
+            poses[name] = transform
+            carriers = tuple(tree.depends_on(name))
+            if carriers:
+                moving[name] = carriers
         box = base_box_forward_lateral(configs, self._base_name)
         length, width = resolve_footprint(
             box,
@@ -293,17 +331,13 @@ class AvoidanceBase(Base):
             width_m=self._width_override,
             robot_radius_m=self._robot_radius_m,
         )
-        self._guard = GuardConfig(
-            length_m=length,
-            width_m=width,
-            padding_m=self._guard.padding_m,
-            stop_gap_m=self._guard.stop_gap_m,
-            time_to_collision_s=self._guard.time_to_collision_s,
-            min_points=self._guard.min_points,
-            step_m=self._guard.step_m,
-            rot_step_rad=self._guard.rot_step_rad,
-        )
+        if (length, width) != (self._guard.length_m, self._guard.width_m):
+            # Which parts reach past the base depends on the base.
+            self._body_version = -1
+        self._guard = dataclasses.replace(self._guard, length_m=length, width_m=width)
         self._poses_mm = poses
+        self._moving_cameras = moving
+        self._ensure_body(robot, poses_cameras=bool(moving))
         if missing:
             self._note_frame_error(
                 f"cameras {missing} are not framed on base {self._base_name!r}; "
@@ -313,15 +347,111 @@ class AvoidanceBase(Base):
         self._frames_ok = True
         self._frame_error = ""
 
+    @property
+    def _body_filters(self) -> bool:
+        """Whether the robot body filters the clouds and adds parts (``robot_body`` on)."""
+        return self._body is not None and self._body_settings.enabled
+
+    def _ensure_body(self, robot: Any, *, poses_cameras: bool) -> Optional[live.BodyTracker]:
+        """The robot-body tracker for this base, started on first use.
+
+        It runs with ``robot_body`` on, and also with it off when a camera
+        rides on an arm: the arm's joints say where that camera points. With
+        it off, nothing is filtered and no parts are added.
+        """
+        if self._body is None and (self._body_settings.enabled or poses_cameras):
+            self._body = live.acquire(
+                self._base_name,
+                dataclasses.replace(self._body_settings, enabled=True),
+                robot,
+                asyncio.get_running_loop(),
+                logger=lambda message: LOGGER.info("avoidance %r %s", self.name, message),
+            )
+            self._body_version = -1
+        return self._body
+
+    def _camera_pose(self, name: str) -> Optional[np.ndarray]:
+        """Where camera ``name`` is in the base now (millimetres); None when unknown.
+
+        A camera on an arm is posed with the arm's latest joints. Until those
+        have been read, its clouds are not used, and driving holds once they
+        go stale.
+        """
+        carriers = self._moving_cameras.get(name)
+        if not carriers:
+            return self._poses_mm.get(name)
+        body = self._body
+        pose = None
+        if body is not None and all(c in body.snapshot.inputs for c in carriers):
+            pose = body.pose_of(name, base_link=False)
+        note = "" if pose is not None else f"joints of {list(carriers)} not read yet"
+        if note != self._camera_notes.get(name, ""):
+            if note:
+                LOGGER.warning("avoidance %r camera %r rides on an arm whose %s", self.name, name, note)
+            else:
+                LOGGER.info("avoidance %r camera %r posed through %s", self.name, name, list(carriers))
+            self._camera_notes[name] = note
+        return None if pose is None else metres_to_millimetres(pose)
+
+    def _self_filter(self):
+        """``prepare_base_points``'s filter for the robot's own returns, or None."""
+        body = self._body
+        if not self._body_filters or body is None or not body.snapshot.shapes:
+            return None
+
+        def own(points_m: np.ndarray, thinned: bool) -> np.ndarray:
+            return body.self_returns(viam_to_base_link(points_m), cords=not thinned)
+
+        return own
+
+    def _body_boxes(self) -> Tuple[Tuple[float, float, float, float, float, float], ...]:
+        """Where returns stay at full resolution for the cord check: each part grown by ``cord_reach_m``.
+
+        Boxes are ``(x_min, x_max, y_min, y_max, z_min, z_max)`` in Viam base
+        axes, metres. Empty when cords are not looked for.
+        """
+        body = self._body
+        settings = self._body_settings
+        if not self._body_filters or body is None or settings.cord_max_points <= 0:
+            return ()
+        pad = max(settings.cord_reach_m, settings.filter_margin_m)
+        return tuple(
+            (
+                -float(p.y_max) - pad,
+                -float(p.y_min) + pad,
+                float(p.x_min) - pad,
+                float(p.x_max) + pad,
+                float(p.z_min) - pad,
+                float(p.z_max) + pad,
+            )
+            for p in body.parts()
+        )
+
+    def _sync_parts(self) -> None:
+        """Copy the body's parts into the guard when the body has moved."""
+        body = self._body
+        if not self._body_filters or body is None:
+            if self._guard.parts:
+                self._guard = dataclasses.replace(self._guard, parts=())
+            return
+        version = body.version
+        if version == self._body_version:
+            return
+        parts = parts_in_base_axes(body.parts(), self._guard.length_m, self._guard.width_m)
+        self._guard = dataclasses.replace(self._guard, parts=parts)
+        self._body_version = version
+
     async def _refresh_clouds(self) -> None:
         if not self._frames_ok:
             return
 
         async def _one(name: str) -> None:
             camera = self._cameras.get(name)
-            pose = self._poses_mm.get(name)
+            pose = self._camera_pose(name)
             if camera is None or pose is None:
                 return
+            self_filter = self._self_filter()
+            body_boxes = self._body_boxes() if self_filter is not None else ()
             try:
                 data = await abandon_after(
                     camera.get_point_cloud(timeout=CLOUD_RPC_TIMEOUT_S),
@@ -338,6 +468,7 @@ class AvoidanceBase(Base):
             loop = asyncio.get_running_loop()
             length = self._guard.length_m
             width = self._guard.width_m
+            min_points = self._guard.min_points
             points = await loop.run_in_executor(
                 None,
                 lambda: prepare_base_points(
@@ -349,6 +480,9 @@ class AvoidanceBase(Base):
                     footprint_width_m=width,
                     max_range_m=self._max_range_m,
                     max_points=MAX_CLOUD_POINTS,
+                    self_filter=self_filter,
+                    body_boxes_m=body_boxes,
+                    per_cell=min_points,
                 ),
             )
             self._clouds[name] = (time.monotonic(), points)
@@ -387,12 +521,11 @@ class AvoidanceBase(Base):
         if not chunks:
             return np.empty((0, 2)), False
         points = np.concatenate(chunks, axis=0)
-        if len(points) > GUARD_MAX_POINTS:
-            step = int(math.ceil(len(points) / float(GUARD_MAX_POINTS)))
-            points = points[:: max(1, step)]
-        return points, False
+        # Keep what every occupied cell needs to count as an obstacle, not every k-th point.
+        return thin_by_cell(points, GUARD_MAX_POINTS, self._guard.min_points), False
 
     def _evaluate(self, twist: Twist) -> GuardResult:
+        self._sync_parts()
         points, stale = self._observation()
         if stale or not self._frames_ok:
             reason = self._frame_error or self._stale_reason()
@@ -477,10 +610,12 @@ class AvoidanceBase(Base):
                 "age_s": None if cached is None else now - cached[0],
                 "points": 0 if points is None else int(len(points)),
             }
-            pose = self._poses_mm.get(name)
+            pose = self._camera_pose(name)
             if pose is not None:
                 info["forward_y"] = float(pose[1, 2])
                 info["origin_y_mm"] = float(pose[1, 3])
+            if name in self._moving_cameras:
+                info["moves_with"] = list(self._moving_cameras[name])
             if points is not None and len(points):
                 ahead = points[:, 1]
                 info["y_min"] = float(np.min(ahead))
@@ -498,6 +633,16 @@ class AvoidanceBase(Base):
                 "length": self._guard.length_m,
                 "width": self._guard.width_m,
             },
+            # Boxes past the base (metres, +Y forward, +X right) swept with it.
+            "parts_m": [
+                {"x": [round(x0, 3), round(x1, 3)], "y": [round(y0, 3), round(y1, 3)]}
+                for x0, x1, y0, y1 in self._guard.parts
+            ],
+            "robot_body": (
+                {**self._body.status(), "enabled": self._body_settings.enabled}
+                if self._body is not None
+                else {"enabled": False}
+            ),
             "cameras": cameras,
             "linear_mm_s": {
                 "x": self._last_result.twist.vx_mps * 1000.0,
@@ -741,6 +886,26 @@ def _twist_key(result: GuardResult) -> Tuple[float, float, float]:
         round(result.twist.vy_mps, 4),
         round(result.twist.wz_rad_s, 4),
     )
+
+
+def parts_in_base_axes(
+    parts: Sequence[Any], length_m: float, width_m: float
+) -> Tuple[Tuple[float, float, float, float], ...]:
+    """robot-body parts (base_link: +x forward, +y left) as guard boxes in Viam base axes.
+
+    Each becomes ``(x_min, x_max, y_min, y_max)`` with +Y forward and +X right.
+    A part that stays within the base adds nothing and is left out.
+    """
+    half_length = length_m / 2.0 + PART_TOLERANCE_M
+    half_width = width_m / 2.0 + PART_TOLERANCE_M
+    rows = []
+    for part in parts:
+        x0, x1 = -float(part.y_max), -float(part.y_min)
+        y0, y1 = float(part.x_min), float(part.x_max)
+        if x0 >= -half_width and x1 <= half_width and y0 >= -half_length and y1 <= half_length:
+            continue
+        rows.append((x0, x1, y0, y1))
+    return tuple(rows)
 
 
 def _float(attrs: Mapping[str, Any], key: str, default: float) -> float:

@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 
-from src.guard import GuardConfig, Twist, decide, regulate
+from src.guard import GuardConfig, Twist, body_reach_m, decide, regulate
 
 
 def _cfg(**overrides) -> GuardConfig:
@@ -102,3 +103,64 @@ def test_clear_path_keeps_the_command_and_curvature():
     assert result.action == "clear"
     assert math.isclose(result.twist.vy_mps, 0.3)
     assert math.isclose(result.twist.wz_rad_s, 0.2)
+
+
+# An arm held straight out ahead: 0.6 m past the 0.3 m bumper, 0.1 m wide.
+ARM_AHEAD = ((-0.05, 0.05, 0.3, 0.9),)
+# An arm held straight out to the right.
+ARM_RIGHT = ((0.2, 0.9, -0.05, 0.05),)
+
+
+def test_an_arm_held_out_stops_before_the_gripper_meets_a_wall():
+    xs = np.linspace(-1.0, 1.0, 21)
+    wall = np.stack([xs, np.full(xs.shape, 1.0)], axis=1)
+    command = Twist(vy_mps=0.4)
+    without = regulate(command, wall, _cfg())
+    with_arm = regulate(command, wall, _cfg(parts=ARM_AHEAD))
+    # The base alone has 0.65 m; the gripper only 0.05 m.
+    assert without.free_m > 0.6
+    assert with_arm.free_m < 0.1
+    assert with_arm.twist.vy_mps < without.twist.vy_mps
+    # Backing away is still free.
+    assert regulate(Twist(vy_mps=-0.4), wall, _cfg(parts=ARM_AHEAD)).action == "clear"
+
+
+def test_turning_does_not_swing_an_arm_through_a_post():
+    post = np.array([[0.6, 0.3]])  # ahead and to the right, past the base's sweep
+    assert regulate(Twist(wz_rad_s=0.5), post, _cfg()).action == "clear"
+    # Counterclockwise swings the arm on the right forward, into the post.
+    toward = regulate(Twist(wz_rad_s=0.5), post, _cfg(parts=ARM_RIGHT))
+    assert toward.action in ("slow", "stop")
+    assert toward.twist.wz_rad_s < 0.5
+    # Clockwise swings it back, away from the post.
+    assert regulate(Twist(wz_rad_s=-0.5), post, _cfg(parts=ARM_RIGHT)).action == "clear"
+
+
+def test_something_under_the_arm_may_be_left_but_not_pushed_deeper():
+    # A box under the outstretched arm, 2 cm in from its right edge.
+    box = np.array([[0.03, 0.6]])
+    cfg = _cfg(parts=ARM_AHEAD)
+    # Strafing right brings it deeper under the arm; strafing left takes it out.
+    assert regulate(Twist(vx_mps=0.2), box, cfg).action == "stop"
+    assert regulate(Twist(vx_mps=-0.2), box, cfg).action == "clear"
+    # Driving on along the arm is fine until the base would reach the box.
+    forward = regulate(Twist(vy_mps=0.2), box, cfg)
+    assert forward.free_m == pytest.approx(0.25, abs=0.03)
+
+
+def test_parts_widen_the_turn_reach():
+    assert body_reach_m(_cfg()) == pytest.approx(math.hypot(0.3, 0.2))
+    assert body_reach_m(_cfg(parts=ARM_RIGHT)) == pytest.approx(math.hypot(0.9, 0.05))
+
+
+def test_points_out_of_reach_are_left_out_without_changing_any_decision(monkeypatch):
+    import src.guard as guard
+
+    rng = np.random.default_rng(9)
+    twists = [Twist(vy_mps=0.4), Twist(vy_mps=-0.3), Twist(wz_rad_s=0.8), Twist(vx_mps=0.2, wz_rad_s=-0.4)]
+    configs = [_cfg(), _cfg(parts=ARM_AHEAD), _cfg(parts=ARM_RIGHT)]
+    clouds = [rng.uniform(-3, 3, (300, 2)) for _ in range(15)]
+    pruned = [[regulate(t, c, cfg) for t in twists for cfg in configs] for c in clouds]
+    monkeypatch.setattr(guard, "_within_reach", lambda points, cfg, travel_m: points)
+    whole = [[regulate(t, c, cfg) for t in twists for cfg in configs] for c in clouds]
+    assert pruned == whole
